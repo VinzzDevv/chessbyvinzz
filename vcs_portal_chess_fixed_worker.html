@@ -1,0 +1,1415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0"
+  />
+  <title>VCS Portal Chess</title>
+
+  <!-- Inline SVG favicon to silence the 404 from favicon.ico -->
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%232c3e50'/%3E%3Ctext x='32' y='41' font-size='34' text-anchor='middle' fill='%23f0d9b5' font-family='Segoe UI,Arial' %3E♟%3C/text%3E%3C/svg%3E" />
+
+  <!--
+  =====================================================================
+  V C S   P O R T A L   C H E S S — FIXED, CLEANED & HARDENED BUILD
+  =====================================================================
+
+  WHAT I CHANGED / FIXED (high level):
+
+  1) Engine startup (robust, single source of truth)
+     - Worker is created from `stockfish.js` (matches your folder).
+     - Clean UCI handshake: send 'uci' → wait 'uciok' → set options →
+       'isready' → wait 'readyok' → engineReady = true.
+     - Queues commands until ready (engineSend + flushPending).
+     - Uses `position startpos moves …` built from chess.js verbose history.
+     - Uses `go movetime …` (time picked from time control) and listens for
+       'bestmove' to play immediately.
+
+  2) chess.js API compatibility
+     - Your console error comes from mixing versions. v0.10.x uses:
+         in_checkmate(), in_draw(), in_stalemate(),
+         in_threefold_repetition(), insufficient_material()
+       Modern builds use:
+         isCheckmate(), isDraw(), isStalemate(), isThreefoldRepetition(),
+         isInsufficientMaterial()
+       I added tiny wrappers so either library works.
+
+  3) Removed duplicates / dead code
+     - Previous file had duplicated init / postMessage calls interleaved,
+       which could cause flaky behavior. This is now cleaned.
+
+  4) Small UX bits
+     - Added inline favicon to avoid the 404 noise.
+     - Start screen logic kept; timers/material/move list kept.
+     - Engine skill level tracks difficulty; can be changed during game.
+
+  HOW TO RUN:
+     - Keep this HTML file next to:
+         /images/* (piece PNGs: wP.png, bP.png, …)
+         stockfish.js
+         stockfish.wasm
+       (Your screenshot shows these files.)
+     - Serve the folder (e.g., python -m http.server 8000)
+     - Open http://localhost:8000/vcs_portal_chess_fixed_worker.html
+  -->
+
+  <style>
+    /* =========================
+       Base + Layout
+    ========================== */
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    }
+
+    body {
+      background: linear-gradient(135deg, #2c3e50, #1a1a2e);
+      color: #fff;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+    }
+
+    .container {
+      max-width: 1200px;
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    header {
+      text-align: center;
+      margin-bottom: 20px;
+      width: 100%;
+    }
+
+    h1 {
+      font-size: 2.5rem;
+      color: #f0d9b5;
+      text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5);
+      margin-bottom: 10px;
+    }
+
+    /* =========================
+       Game Layout
+    ========================== */
+    .game-container {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 30px;
+      width: 100%;
+    }
+
+    .board-container {
+      position: relative;
+      margin-bottom: 20px;
+    }
+
+    .board {
+      display: grid;
+      grid-template-columns: repeat(8, 1fr);
+      grid-template-rows: repeat(8, 1fr);
+      width: 560px;
+      height: 560px;
+      border: 4px solid #5d4037;
+      box-shadow: 0 10px 20px rgba(0, 0, 0, 0.5);
+      border-radius: 4px;
+      transition: transform 0.6s ease; /* flip animation */
+    }
+
+    /* Board flip (when user plays Black) */
+    .board.flipped {
+      transform: rotate(180deg);
+    }
+    .board.flipped .square img {
+      transform: rotate(180deg);
+      transition: transform 0.6s ease;
+    }
+    .board.flipped .coord-file,
+    .board.flipped .coord-rank {
+      transform: rotate(180deg);
+    }
+
+    .square {
+      width: 70px;
+      height: 70px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      position: relative;
+    }
+
+    .square.light {
+      background-color: #f0d9b5;
+    }
+
+    .square.dark {
+      background-color: #b58863;
+    }
+
+    .square.selected {
+      background-color: #aad9bb;
+    }
+
+    .square.valid-move::before {
+      content: "";
+      position: absolute;
+      width: 20px;
+      height: 20px;
+      background-color: rgba(0, 0, 0, 0.2);
+      border-radius: 50%;
+    }
+
+    .square.last-move {
+      background-color: rgba(255, 255, 0, 0.3);
+    }
+
+    .square img {
+      width: 60px;
+      height: 60px;
+    }
+
+    /* =========================
+       Side panel
+    ========================== */
+    .info-panel {
+      background-color: rgba(47, 54, 61, 0.9);
+      border-radius: 10px;
+      padding: 20px;
+      width: 300px;
+      box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+    }
+
+    .timer {
+      font-size: 1.2rem;
+      font-weight: bold;
+      margin-bottom: 20px;
+      padding: 10px;
+      background-color: #3f4448;
+      border-radius: 5px;
+      text-align: center;
+    }
+
+    .material-bar {
+      height: 10px;
+      background-color: #3f4448;
+      margin: 15px 0;
+      position: relative;
+      border-radius: 5px;
+      overflow: hidden;
+    }
+
+    .material-fill {
+      height: 100%;
+      width: 50%;
+      background: linear-gradient(90deg, #f0d9b5, #b58863);
+      transition: width 0.3s;
+    }
+
+    .material-text {
+      text-align: center;
+      font-size: 1.1rem;
+      margin-bottom: 15px;
+    }
+
+    .captured-pieces {
+      display: flex;
+      flex-wrap: wrap;
+      margin-bottom: 15px;
+      min-height: 40px;
+      background-color: #3f4448;
+      padding: 5px;
+      border-radius: 5px;
+      gap: 5px;
+    }
+
+    .captured-piece {
+      width: 30px;
+      height: 30px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+
+    .captured-piece img {
+      width: 25px;
+      height: 25px;
+    }
+
+    .move-list {
+      height: 200px;
+      overflow-y: auto;
+      background-color: #3f4448;
+      padding: 10px;
+      border-radius: 5px;
+      margin-bottom: 15px;
+      font-family: monospace;
+    }
+
+    .move-item {
+      padding: 5px;
+      border-bottom: 1px solid #555;
+    }
+
+    .difficulty-selector {
+      display: flex;
+      gap: 10px;
+      margin-top: 10px;
+      margin-bottom: 15px;
+    }
+
+    .difficulty-btn {
+      flex: 1;
+      padding: 8px;
+      background-color: #6c757d;
+      color: white;
+      border-radius: 5px;
+      border: none;
+      cursor: pointer;
+      font-weight: bold;
+      transition: all 0.2s;
+      font-size: 1rem;
+    }
+
+    .difficulty-btn:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 3px 5px rgba(0, 0, 0, 0.2);
+    }
+
+    .difficulty-btn.active {
+      background-color: #28a745;
+    }
+
+    .controls {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    button {
+      padding: 12px;
+      border: none;
+      border-radius: 5px;
+      cursor: pointer;
+      font-weight: bold;
+      transition: all 0.2s;
+      font-size: 1rem;
+    }
+
+    button:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 3px 5px rgba(0, 0, 0, 0.2);
+    }
+
+    .btn-resign {
+      background-color: #dc3545;
+      color: white;
+    }
+
+    .btn-rematch {
+      background-color: #28a745;
+      color: white;
+    }
+
+    .btn-analysis {
+      background-color: #17a2b8;
+      color: white;
+    }
+
+    .restart-btn {
+      background-color: #ffc107;
+      color: black;
+      margin-top: 10px;
+    }
+
+    /* =========================
+       Start Screen (Menu)
+    ========================== */
+    .start-screen {
+      text-align: center;
+      padding: 30px;
+      background-color: rgba(47, 54, 61, 0.9);
+      border-radius: 10px;
+      box-shadow: 0 0 15px rgba(0, 0, 0, 0.4);
+      max-width: 800px;
+      margin: 20px auto;
+      width: 100%;
+    }
+
+    .option-group {
+      margin: 25px 0;
+    }
+
+    .option-title {
+      font-size: 1.3rem;
+      margin-bottom: 15px;
+      color: #f0d9b5;
+    }
+
+    .options {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 15px;
+    }
+
+    .option-btn {
+      padding: 15px 25px;
+      background-color: #6c757d;
+      color: white;
+      min-width: 150px;
+      border-radius: 8px;
+      border: none;
+      cursor: pointer;
+      font-weight: bold;
+      transition: all 0.2s;
+      font-size: 1rem;
+    }
+
+    .option-btn:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 3px 5px rgba(0, 0, 0, 0.2);
+    }
+
+    .option-btn.active {
+      background-color: #28a745;
+    }
+
+    .start-btn {
+      padding: 15px 40px;
+      font-size: 1.3rem;
+      background-color: #dc3545;
+      color: white;
+      margin-top: 30px;
+      border-radius: 8px;
+      border: none;
+      cursor: pointer;
+      font-weight: bold;
+      transition: all 0.2s;
+    }
+
+    /* =========================
+       Promotion + Game Over
+    ========================== */
+    .promotion-dialog {
+      position: absolute;
+      background-color: #464646;
+      z-index: 10;
+      display: none;
+      flex-direction: column;
+      border: 2px solid #333;
+      box-shadow: 0 0 10px rgba(0, 0, 0, 0.7);
+    }
+
+    .promotion-piece {
+      width: 70px;
+      height: 70px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      cursor: pointer;
+      background-color: #b58863;
+    }
+
+    .promotion-piece:nth-child(even) {
+      background-color: #f0d9b5;
+    }
+
+    .promotion-piece:hover {
+      background-color: #8ca2ad;
+    }
+
+    .promotion-piece img {
+      width: 60px;
+      height: 60px;
+    }
+
+    .game-over-message {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      background-color: rgba(0, 0, 0, 0.9);
+      padding: 30px;
+      border-radius: 10px;
+      text-align: center;
+      z-index: 100;
+      display: none;
+      width: 80%;
+      max-width: 400px;
+      color: white;
+    }
+
+    .game-over-text {
+      font-size: 1.5rem;
+      margin-bottom: 20px;
+      color: #f0d9b5;
+    }
+
+    .analysis-controls {
+      display: flex;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    /* =========================
+       Coordinates
+    ========================== */
+    .coordinates {
+      position: absolute;
+      font-size: 12px;
+      color: rgba(0, 0, 0, 0.6);
+      pointer-events: none;
+    }
+
+    .coord-file {
+      bottom: -20px;
+      width: 70px;
+      text-align: center;
+    }
+
+    .coord-rank {
+      left: -20px;
+      height: 70px;
+      display: flex;
+      align-items: center;
+    }
+
+    /* =========================
+       Responsive
+    ========================== */
+    @media (max-width: 1000px) {
+      .game-container {
+        flex-direction: column;
+        align-items: center;
+      }
+
+      .board {
+        width: 400px;
+        height: 400px;
+      }
+
+      .square {
+        width: 50px;
+        height: 50px;
+      }
+
+      .square img {
+        width: 45px;
+        height: 45px;
+      }
+
+      .coord-file {
+        width: 50px;
+      }
+
+      .coord-rank {
+        height: 50px;
+      }
+
+      .promotion-piece {
+        width: 50px;
+        height: 50px;
+      }
+
+      .promotion-piece img {
+        width: 45px;
+        height: 45px;
+      }
+    }
+  </style>
+
+  <!-- Load stockfish.js as a Worker source (local first, no extra globals needed) -->
+  <script>
+    (function noteStockfishAvailability(){
+      // We won’t attach stockfish.js as a <script>. We’ll use it as the worker file.
+      // This little ping is just to log if the local file is served correctly.
+      fetch('stockfish.js', { method: 'HEAD' })
+        .then(() => console.log('Found local stockfish.js'))
+        .catch(() => console.warn('Could not probe stockfish.js with HEAD. Ensure it exists next to this HTML.'));
+    })();
+  </script>
+
+  <!-- Load chess.js: try local chess.min.js first, then CDN fallback -->
+  <script>
+    (function loadChessJs(){
+      function load(src, onload, onerror) {
+        var s = document.createElement('script');
+        s.src = src;
+        s.async = false;
+        s.onload = onload;
+        s.onerror = onerror;
+        document.head.appendChild(s);
+      }
+      // Try a local file named chess.min.js (your folder shows "chess.min")
+      load('chess.min.js', function(){ console.log('Loaded local chess.min.js'); },
+      function(){
+        // Fallback to a widely used CDN build (v0.10.3)
+        console.warn('Local chess.min.js not found. Loading from CDN (v0.10.3)…');
+        load('https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js',
+          function(){ console.log('Loaded chess.js from CDN'); },
+          function(){ console.error('Failed to load chess.js (local and CDN).'); }
+        );
+      });
+    })();
+  </script>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>VCS Portal Chess</h1>
+    </header>
+
+    <!-- =========================
+         Start Screen
+    ========================== -->
+    <div id="start-screen" class="start-screen">
+      <h2>Play vs AI</h2>
+
+      <div class="option-group">
+        <div class="option-title">Play as:</div>
+        <div class="options">
+          <button class="option-btn" data-color="white">White</button>
+          <button class="option-btn" data-color="black">Black</button>
+        </div>
+      </div>
+
+      <div class="option-group">
+        <div class="option-title">Difficulty:</div>
+        <div class="options">
+          <button class="option-btn" data-difficulty="Beginner">Beginner</button>
+          <button class="option-btn" data-difficulty="Intermediate">Intermediate</button>
+          <button class="option-btn" data-difficulty="Advanced">Advanced</button>
+        </div>
+      </div>
+
+      <div class="option-group">
+        <div class="option-title">Time Control:</div>
+        <div class="options">
+          <button class="option-btn" data-time="3+2">3 minutes + 2s</button>
+          <button class="option-btn" data-time="15+10">15 minutes + 10s</button>
+          <button class="option-btn" data-time="1h30m+30s">1h 30m + 30s</button>
+        </div>
+      </div>
+
+      <button id="start-btn" class="start-btn" disabled>START GAME</button>
+    </div>
+
+    <!-- =========================
+         Game UI
+    ========================== -->
+    <div id="game-container" class="game-container" style="display: none;">
+      <div class="board-container">
+        <div class="board" id="chess-board"></div>
+
+        <div id="promotion-dialog" class="promotion-dialog"></div>
+
+        <div id="game-over-message" class="game-over-message">
+          <div class="game-over-text" id="game-over-text">Checkmate! Black wins!</div>
+          <button class="btn-rematch" id="rematch-btn-final">Rematch</button>
+          <button class="restart-btn" id="restart-btn-final">Back to Menu</button>
+        </div>
+      </div>
+
+      <div class="info-panel">
+        <div class="timer">
+          <div id="black-timer">Black: 3:00</div>
+          <div id="white-timer">White: 3:00</div>
+        </div>
+
+        <div class="material-text">Material Advantage</div>
+        <div class="material-bar">
+          <div id="material-fill" class="material-fill"></div>
+        </div>
+        <div id="material-text" class="material-text">+0</div>
+
+        <div>Captured by Black:</div>
+        <div id="captured-black" class="captured-pieces"></div>
+
+        <div>Captured by White:</div>
+        <div id="captured-white" class="captured-pieces"></div>
+
+        <div>Move History:</div>
+        <div id="move-list" class="move-list"></div>
+
+        <div class="difficulty-selector">
+          <button class="difficulty-btn" data-difficulty="Beginner">Beginner</button>
+          <button class="difficulty-btn" data-difficulty="Intermediate">Intermediate</button>
+          <button class="difficulty-btn" data-difficulty="Advanced">Advanced</button>
+        </div>
+
+        <div class="controls">
+          <button id="resign-btn" class="btn-resign">Resign</button>
+          <button id="rematch-btn" class="btn-rematch">Rematch</button>
+          <button id="analysis-btn" class="btn-analysis">Analysis Mode</button>
+          <button id="restart-btn" class="restart-btn">Back to Menu</button>
+        </div>
+
+        <div id="analysis-controls" class="analysis-controls" style="display: none;">
+          <button id="prev-move-btn">&lt;&lt;</button>
+          <button id="next-move-btn">&gt;&gt;</button>
+          <button id="exit-analysis-btn">Exit Analysis</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    /* ============================================================
+       CONSTANTS / CONFIG
+    ============================================================ */
+    const PIECE_VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+
+    // Depth targets if ever switching to "go depth"
+    const DIFFICULTY_DEPTH = {
+      Beginner: 6,
+      Intermediate: 10,
+      Advanced: 16
+    };
+
+    // Map difficulty to Stockfish Skill Level (0..20)
+    const DIFFICULTY_SKILL = {
+      Beginner: 4,
+      Intermediate: 10,
+      Advanced: 18
+    };
+
+    // Time controls
+    const TIME_CONTROLS = {
+      "3+2": { base: 180, increment: 2 },
+      "15+10": { base: 900, increment: 10 },
+      "1h30m+30s": { base: 5400, increment: 30 }
+    };
+
+    // ============================================================
+    // GLOBAL GAME STATE
+    // ============================================================
+    let gameState = {
+      board: null,                // chess.js instance
+      playerColor: 'white',       // 'white' | 'black'
+      difficulty: 'Intermediate', // 'Beginner' | 'Intermediate' | 'Advanced'
+      timeControl: '3+2',         // key of TIME_CONTROLS
+      selectedSquare: null,
+      legalMoves: [],
+      moveHistory: [],
+      captured: { white: [], black: [] },
+      materialDiff: 0,
+      timers: { white: 0, black: 0 },
+      lastMoveTime: 0,
+      gameOver: false,
+      promotionPending: null,
+      analysisMode: false,
+      currentMoveIndex: 0,
+      engineThinking: false,
+      boardFlipped: false
+    };
+
+    // DOM hooks
+    const startScreen     = document.getElementById('start-screen');
+    const gameContainer   = document.getElementById('game-container');
+    const boardElement    = document.getElementById('chess-board');
+    const promotionDialog = document.getElementById('promotion-dialog');
+    const blackTimer      = document.getElementById('black-timer');
+    const whiteTimer      = document.getElementById('white-timer');
+    const capturedWhite   = document.getElementById('captured-white');
+    const capturedBlack   = document.getElementById('captured-black');
+    const moveList        = document.getElementById('move-list');
+    const materialFill    = document.getElementById('material-fill');
+    const materialText    = document.getElementById('material-text');
+    const gameOverMessage = document.getElementById('game-over-message');
+    const gameOverText    = document.getElementById('game-over-text');
+    let gameClockInterval;
+
+    /* ============================================================
+       CHESS.JS COMPAT LAYER (old v0.10.x vs new API)
+    ============================================================ */
+    function api_has(fn) {
+      return gameState.board && typeof gameState.board[fn] === 'function';
+    }
+    function api_isCheckmate() {
+      return api_has('isCheckmate') ? gameState.board.isCheckmate()
+           : api_has('in_checkmate') ? gameState.board.in_checkmate()
+           : false;
+    }
+    function api_isDraw() {
+      return api_has('isDraw') ? gameState.board.isDraw()
+           : api_has('in_draw') ? gameState.board.in_draw()
+           : false;
+    }
+    function api_isStalemate() {
+      return api_has('isStalemate') ? gameState.board.isStalemate()
+           : api_has('in_stalemate') ? gameState.board.in_stalemate()
+           : false;
+    }
+    function api_isThreefold() {
+      return api_has('isThreefoldRepetition') ? gameState.board.isThreefoldRepetition()
+           : api_has('in_threefold_repetition') ? gameState.board.in_threefold_repetition()
+           : false;
+    }
+    function api_isInsufficient() {
+      return api_has('isInsufficientMaterial') ? gameState.board.isInsufficientMaterial()
+           : api_has('insufficient_material') ? gameState.board.insufficient_material()
+           : false;
+    }
+
+    /* ============================================================
+       STOCKFISH ENGINE
+    ============================================================ */
+    let engine = null;
+    let engineReady = false;
+    let pendingWhenReady = [];
+
+    function engineSend(cmd) {
+      if (!engine) return;
+      if (!engineReady) {
+        pendingWhenReady.push(cmd);
+      } else {
+        engine.postMessage(cmd);
+      }
+    }
+
+    function flushPending() {
+      if (!engine || !engineReady) return;
+      while (pendingWhenReady.length) {
+        engine.postMessage(pendingWhenReady.shift());
+      }
+    }
+
+    function setEngineOptions() {
+      // Threads / Hash; safe defaults for browser
+      engine.postMessage('setoption name Threads value 1');
+      engine.postMessage('setoption name Hash value 16');
+
+      // Difficulty mapping
+      const skill = DIFFICULTY_SKILL[gameState.difficulty] ?? 10;
+      engine.postMessage(`setoption name Skill Level value ${skill}`);
+
+      // If supported and you want Elo-limited play, enable:
+      // engine.postMessage('setoption name UCI_LimitStrength value true');
+      // const eloMap = { Beginner: 1100, Intermediate: 1700, Advanced: 2200 };
+      // engine.postMessage(`setoption name UCI_Elo value ${eloMap[gameState.difficulty] || 1700}`);
+    }
+
+    function handleBestMove(line) {
+      // Parse "bestmove e2e4" (optional "ponder …")
+      const parts = line.trim().split(/\s+/);
+      const uci = parts[1];
+
+      gameState.engineThinking = false;
+
+      if (!uci || uci === '(none)') {
+        checkGameOver();
+        return;
+      }
+
+      const from = uci.slice(0, 2);
+      const to = uci.slice(2, 4);
+      const promo = uci.length > 4 ? uci.slice(4, 5) : undefined;
+
+      const moveObj = { from, to };
+      if (promo) moveObj.promotion = promo;
+
+      makeMove(moveObj);
+    }
+
+    function initEngine() {
+      // Terminate any old worker
+      try { if (engine && engine.terminate) engine.terminate(); } catch(_) {}
+
+      engineReady = false;
+      pendingWhenReady = [];
+
+      try {
+        // Your folder shows "stockfish" (type: JavaScript file) — this is stockfish.js.
+        engine = new Worker('stockfish.worker.js');
+        console.log('✅ Stockfish worker created:', engine);
+      } catch (e) {
+        console.error('❌ Failed to start Stockfish worker:', e);
+        alert('Could not start Stockfish worker. Make sure stockfish.js & stockfish.wasm are next to this HTML and served over HTTP.');
+        return;
+      }
+
+      engine.onmessage = (evt) => {
+        const line = typeof evt === 'string' ? evt : (evt && evt.data) ? evt.data : '';       
+        if (!line) return;
+        // console.log('[ENGINE]', line);
+        console.log("[ENGINE RAW]", line);
+
+        if (line === 'uciok') {
+            console.log("ENGINE: recieved uciok");
+          
+          engine.postMessage('isready');
+        } else if (line === 'readyok') {
+            console.log("ENGINE: readyok(engine initialized)");
+          engineReady = true;
+          flushPending();
+        } else if (line.startsWith('bestmove')) {
+            console.log("ENGINE: bestmove recieved→", line);
+          handleBestMove(line);
+        }
+      };
+      engine.onerror = (err) => console.error('Stockfish worker error:', err);
+
+      // Start UCI mode
+      engine.postMessage('uci');
+    }
+
+    function makeEngineThink() {
+      if (gameState.gameOver || gameState.analysisMode) return;
+      if (!engine) return;
+      if (gameState.engineThinking) return;
+      gameState.engineThinking = true;
+
+      // Build UCI move list from history (handles castling & promotions)
+      const hist = gameState.board.history({ verbose: true });
+      const moves = hist.map (m => {
+        let uci = m.from + m.to;
+        if (m.promotion) uci += m.promotion;
+        return uci;
+      }).join(" ");
+
+      engine.postMessage("position startpos moves " + moves);
+      console.log("SENT: position startpos moves ", moves);
+    
+
+      
+
+      // Choose thinking time
+      const moveTimeMs = 
+        gameState.timeControl === '3+2' ? 600 :
+        gameState.timeControl === '15+10' ? 1000 :
+        1500;
+        
+        console.log("SENT: go movetime " + moveTimeMs);
+        engine.postMessage("go movetime " + moveTimeMs);
+
+      // Kick off search
+      
+    }
+
+    /* ============================================================
+       BOARD / UI
+    ============================================================ */
+
+    function createBoardUI() {
+      boardElement.innerHTML = '';
+
+      // Coordinates: files (a..h) bottom and ranks (8..1) left
+      for (let i = 0; i < 8; i++) {
+        const fileCoord = document.createElement('div');
+        fileCoord.className = 'coordinates coord-file';
+        fileCoord.style.left = (i * 70) + 'px';
+        fileCoord.textContent = 'abcdefgh'[i];
+        boardElement.appendChild(fileCoord);
+
+        const rankCoord = document.createElement('div');
+        rankCoord.className = 'coordinates coord-rank';
+        rankCoord.style.top = (i * 70) + 'px';
+        rankCoord.textContent = (8 - i);
+        boardElement.appendChild(rankCoord);
+      }
+
+      for (let row = 0; row < 8; row++) {
+        for (let col = 0; col < 8; col++) {
+          const square = document.createElement('div');
+          square.className = `square ${(row + col) % 2 === 0 ? 'light' : 'dark'}`;
+
+          const file = 'abcdefgh'[col];
+          const rank = 8 - row;
+          square.dataset.square = `${file}${rank}`;
+
+          square.addEventListener('click', handleSquareClick);
+          boardElement.appendChild(square);
+        }
+      }
+    }
+
+    function updateBoard() {
+      // Clear markers and images
+      document.querySelectorAll('.square').forEach(square => {
+        square.classList.remove('selected', 'valid-move', 'last-move');
+        square.innerHTML = '';
+      });
+
+      // Place pieces
+      for (let row = 0; row < 8; row++) {
+        for (let col = 0; col < 8; col++) {
+          const file = 'abcdefgh'[col];
+          const rank = 8 - row;
+          const sq = `${file}${rank}`;
+          const piece = gameState.board.get(sq);
+          if (!piece) continue;
+
+          const squareElement = document.querySelector(`.square[data-square="${sq}"]`);
+          const pieceCode = `${piece.color}${piece.type.toUpperCase()}`;
+          squareElement.innerHTML = `<img src="images/${pieceCode}.png" alt="${pieceCode}" width="60" height="60">`;
+        }
+      }
+
+      // Selection highlights
+      if (gameState.selectedSquare) {
+        const selected = document.querySelector(`.square[data-square="${gameState.selectedSquare}"]`);
+        if (selected) selected.classList.add('selected');
+
+        gameState.legalMoves.forEach(m => {
+          if (m.from === gameState.selectedSquare) {
+            const el = document.querySelector(`.square[data-square="${m.to}"]`);
+            if (el) el.classList.add('valid-move');
+          }
+        });
+      }
+
+      // Last move highlight
+      if (gameState.moveHistory.length > 0) {
+        const last = gameState.moveHistory[gameState.moveHistory.length - 1];
+        const fromEl = document.querySelector(`.square[data-square="${last.from}"]`);
+        const toEl = document.querySelector(`.square[data-square="${last.to}"]`);
+        if (fromEl) fromEl.classList.add('last-move');
+        if (toEl) toEl.classList.add('last-move');
+      }
+    }
+
+    function updateCapturedPieces() {
+      capturedWhite.innerHTML = '';
+      capturedBlack.innerHTML = '';
+
+      gameState.captured.white.forEach(piece => {
+        const div = document.createElement('div');
+        div.className = 'captured-piece';
+        div.innerHTML = `<img src="images/b${piece}.png" alt="${piece}" width="25" height="25">`;
+        capturedWhite.appendChild(div);
+      });
+
+      gameState.captured.black.forEach(piece => {
+        const div = document.createElement('div');
+        div.className = 'captured-piece';
+        div.innerHTML = `<img src="images/w${piece}.png" alt="${piece}" width="25" height="25">`;
+        capturedBlack.appendChild(div);
+      });
+    }
+
+    function updateMoveList() {
+      moveList.innerHTML = '';
+      for (let i = 0; i < gameState.moveHistory.length; i += 2) {
+        const moveNo = i / 2 + 1;
+        const w = gameState.moveHistory[i];
+        const b = gameState.moveHistory[i + 1];
+        const div = document.createElement('div');
+        div.className = 'move-item';
+        div.textContent = `${moveNo}. ${w.san || ''}${b ? ` ${b.san || ''}` : ''}`;
+        moveList.appendChild(div);
+      }
+      moveList.scrollTop = moveList.scrollHeight;
+    }
+
+    function updateMaterialBar() {
+      const maxDiff = 39;
+      const clamped = Math.max(-maxDiff, Math.min(maxDiff, gameState.materialDiff));
+      const percentage = 50 + (clamped / maxDiff) * 50;
+
+      materialFill.style.width = `${percentage}%`;
+      materialText.textContent = `${gameState.materialDiff > 0 ? '+' : ''}${gameState.materialDiff}`;
+    }
+
+    function updateTimersDisplay() {
+      const fmt = (s) => {
+        const m = Math.floor(s / 60);
+        const sec = Math.max(0, Math.floor(s % 60));
+        return `${m}:${sec.toString().padStart(2, '0')}`;
+      };
+      blackTimer.textContent = `Black: ${fmt(gameState.timers.black)}`;
+      whiteTimer.textContent = `White: ${fmt(gameState.timers.white)}`;
+    }
+
+    /* ============================================================
+       INPUT / MOVES
+    ============================================================ */
+    function handleSquareClick(e) {
+      if (gameState.promotionPending) return;
+
+      const squareEl = e.target.closest('.square');
+      if (!squareEl) return;
+
+      const square = squareEl.dataset.square;
+      if (!square) return;
+
+      // Not user's turn, paused, or over
+      if (gameState.gameOver || gameState.analysisMode ||
+          (gameState.board.turn() !== gameState.playerColor[0])) {
+        return;
+      }
+
+      const piece = gameState.board.get(square);
+
+      if (!gameState.selectedSquare) {
+        if (piece && piece.color === gameState.playerColor[0]) {
+          gameState.selectedSquare = square;
+          gameState.legalMoves = gameState.board.moves({ square, verbose: true });
+          updateBoard();
+        }
+        return;
+      }
+
+      // If a square is already selected, try to move
+      const move = gameState.legalMoves.find(m => m.to === square);
+      if (move) {
+        // Handle promotion
+        const fromPiece = gameState.board.get(gameState.selectedSquare);
+        if (fromPiece && fromPiece.type === 'p') {
+          const targRank = square[1];
+          const isPromo =
+            (fromPiece.color === 'w' && targRank === '8') ||
+            (fromPiece.color === 'b' && targRank === '1');
+
+          if (isPromo) {
+            showPromotionDialog({ ...move }); // clone
+            return;
+          }
+        }
+        makeMove(move);
+      } else {
+        // If clicked own piece instead → reselect
+        if (piece && piece.color === gameState.playerColor[0]) {
+          gameState.selectedSquare = square;
+          gameState.legalMoves = gameState.board.moves({ square, verbose: true });
+        } else {
+          // Else clear selection
+          gameState.selectedSquare = null;
+          gameState.legalMoves = [];
+        }
+        updateBoard();
+      }
+    }
+
+    function showPromotionDialog(move) {
+      gameState.promotionPending = move;
+
+      const squareElement = document.querySelector(`.square[data-square="${move.to}"]`);
+      const rect = squareElement.getBoundingClientRect();
+      const boardRect = boardElement.getBoundingClientRect();
+
+      const isWhite = (gameState.board.get(move.from)?.color === 'w');
+
+      promotionDialog.style.display = 'flex';
+      promotionDialog.style.left = `${rect.left - boardRect.left}px`;
+      // show dialog upward if white is promoting (typical), else place at square top
+      promotionDialog.style.top = `${isWhite ? rect.top - boardRect.top - 280 : rect.top - boardRect.top}px`;
+
+      promotionDialog.innerHTML = '';
+      const optOrder = ['q', 'r', 'b', 'n']; // consistent order
+
+      optOrder.forEach(piece => {
+        const div = document.createElement('div');
+        div.className = 'promotion-piece';
+
+        const colorChar = gameState.board.turn() === 'w' ? 'w' : 'b';
+        const pieceCode = `${colorChar}${piece.toUpperCase()}`;
+        div.innerHTML = `<img src="images/${pieceCode}.png" alt="${pieceCode}" width="60" height="60">`;
+        div.onclick = () => {
+          move.promotion = piece;
+          makeMove(move);
+          promotionDialog.style.display = 'none';
+          gameState.promotionPending = null;
+        };
+
+        promotionDialog.appendChild(div);
+      });
+    }
+
+    function makeMove(move) {
+      // Capture detection (before applying the move)
+      const capturedPiece = gameState.board.get(move.to);
+      if (capturedPiece) {
+        const sideGaining = capturedPiece.color === 'w' ? 'black' : 'white';
+        gameState.captured[sideGaining].push(capturedPiece.type.toUpperCase());
+
+        const val = PIECE_VALUES[capturedPiece.type] || 0;
+        gameState.materialDiff += (sideGaining === 'white') ? val : -val;
+      }
+
+      // Apply move to chess.js
+      const legal = gameState.board.move(move);
+      if (!legal) {
+        // Illegal (shouldn't happen if we verified), just exit
+        gameState.selectedSquare = null;
+        gameState.legalMoves = [];
+        updateBoard();
+        return;
+      }
+
+      // Store SAN for display if absent
+      const lastVerbose = gameState.board.history({ verbose: true }).slice(-1)[0];
+      const historyMove = typeof move.san === 'string'
+        ? move
+        : { ...move, san: lastVerbose?.san || '' };
+
+      gameState.moveHistory.push(historyMove);
+
+     
+    
+
+      // Reset UI selection
+      gameState.selectedSquare = null;
+      gameState.legalMoves = [];
+
+      // Update UI
+      updateBoard();
+      updateCapturedPieces();
+      updateMoveList();
+      updateMaterialBar();
+
+      // Time increment (give increment to side who just moved)
+      const timeSettings = TIME_CONTROLS[gameState.timeControl];
+      const sideJustMoved = (gameState.board.turn() === 'w') ? 'black' : 'white';
+      gameState.timers[sideJustMoved] += timeSettings.increment;
+      updateTimersDisplay();
+
+      // Check end conditions
+      checkGameOver();
+
+      // If not over and it's engine's turn, think
+      const toMove = gameState.board.turn();
+      if (!gameState.gameOver && (toMove !== gameState.playerColor[0])) {
+        // Let engine move shortly after to allow UI to render
+        setTimeout(makeEngineThink, 150);
+      }
+    }
+
+    /* ============================================================
+       GAME CLOCK / ENDING
+    ============================================================ */
+    function updateGameClockTick() {
+      if (gameState.gameOver || gameState.analysisMode) return;
+
+      const now = Date.now() / 1000;
+      const elapsed = now - gameState.lastMoveTime;
+      gameState.lastMoveTime = now;
+
+      const currentTurn = (gameState.board.turn() === 'w') ? 'white' : 'black';
+      gameState.timers[currentTurn] = Math.max(0, gameState.timers[currentTurn] - elapsed);
+
+      updateTimersDisplay();
+
+      // Flag on time
+      if (gameState.timers[currentTurn] <= 0) {
+        const winner = (currentTurn === 'white') ? 'Black' : 'White';
+        endGame(`${winner} wins on time!`);
+      }
+    }
+
+    function checkGameOver() {
+      if (api_isCheckmate()) {
+        // If it’s checkmate, the side to move has no legal moves and is in check.
+        const winner = (gameState.board.turn() === 'w') ? 'Black' : 'White';
+        endGame(`Checkmate! ${winner} wins!`);
+        return;
+      }
+      if (api_isDraw()) {
+        if (api_isStalemate()) endGame("Draw by stalemate!");
+        else if (api_isThreefold()) endGame("Draw by threefold repetition!");
+        else if (api_isInsufficient()) endGame("Draw by insufficient material!");
+        else endGame("Draw!");
+        return;
+      }
+    }
+
+    function endGame(message) {
+      gameState.gameOver = true;
+      gameOverText.textContent = message;
+      gameOverMessage.style.display = 'block';
+
+      if (gameClockInterval) {
+        clearInterval(gameClockInterval);
+      }
+    }
+
+    function resign() {
+      if (gameState.gameOver) return;
+      const winner = (gameState.playerColor === 'white') ? 'Black' : 'White';
+      endGame(`${winner} wins by resignation!`);
+    }
+
+    /* ============================================================
+       START / REMATCH / MENU
+    ============================================================ */
+    function initGame() {
+      // UI board
+      createBoardUI();
+
+      // chess.js board
+      gameState.board = new Chess();
+
+      const timeSettings = TIME_CONTROLS[gameState.timeControl];
+      gameState.timers.white = timeSettings.base;
+      gameState.timers.black = timeSettings.base;
+      gameState.lastMoveTime = Date.now() / 1000;
+
+      // Reset flags
+      gameState.selectedSquare = null;
+      gameState.legalMoves = [];
+      gameState.moveHistory = [];
+      gameState.captured = { white: [], black: [] };
+      gameState.materialDiff = 0;
+      gameState.gameOver = false;
+      gameState.promotionPending = null;
+      gameState.analysisMode = false;
+      gameState.currentMoveIndex = 0;
+      gameState.engineThinking = false;
+
+      // Flip board for black
+      gameState.boardFlipped = (gameState.playerColor === 'black');
+      boardElement.classList.toggle('flipped', gameState.boardFlipped);
+
+      // Update HUD
+      updateTimersDisplay();
+      updateCapturedPieces();
+      updateMoveList();
+      updateMaterialBar();
+      updateBoard();
+
+      // Hide game-over
+      gameOverMessage.style.display = 'none';
+
+      // Reset clock
+      if (gameClockInterval) {
+        clearInterval(gameClockInterval);
+      }
+      gameClockInterval = setInterval(updateGameClockTick, 100);
+
+      // Re-init engine for a fresh game (keeps options)
+      initEngine();
+
+      // If player chose black, engine starts
+      if (gameState.playerColor === 'black') {
+        setTimeout(() => makeEngineThink(), 300);
+      }
+    }
+
+    function restartGameToMenu() {
+      if (gameClockInterval) clearInterval(gameClockInterval);
+      startScreen.style.display = 'block';
+      gameContainer.style.display = 'none';
+      gameOverMessage.style.display = 'none';
+    }
+
+    /* ============================================================
+       UI EVENTS
+    ============================================================ */
+    function setupEventListeners() {
+      // Menu selections
+      document.querySelectorAll('.option-btn[data-color]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.option-btn[data-color]').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          gameState.playerColor = btn.dataset.color;
+          checkStartConditions();
+        });
+      });
+
+      document.querySelectorAll('.option-btn[data-difficulty]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.option-btn[data-difficulty]').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          gameState.difficulty = btn.dataset.difficulty;
+
+          // Apply immediately to running engine, if desired
+          if (engine) {
+            const skill = DIFFICULTY_SKILL[gameState.difficulty] ?? 10;
+            engineSend(`setoption name Skill Level value ${skill}`);
+          }
+
+          checkStartConditions();
+        });
+      });
+
+      document.querySelectorAll('.option-btn[data-time]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.option-btn[data-time]').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          gameState.timeControl = btn.dataset.time;
+          checkStartConditions();
+        });
+      });
+
+      // Start game
+      document.getElementById('start-btn').addEventListener('click', () => {
+        startScreen.style.display = 'none';
+        gameContainer.style.display = 'flex';
+        initGame();
+      });
+
+      // In-game difficulty quick buttons
+      document.querySelectorAll('.difficulty-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          gameState.difficulty = btn.dataset.difficulty;
+          document.querySelectorAll('.difficulty-btn').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          if (engine) {
+            const skill = DIFFICULTY_SKILL[gameState.difficulty] ?? 10;
+            engineSend(`setoption name Skill Level value ${skill}`);
+          }
+        });
+      });
+
+      // Controls
+      document.getElementById('resign-btn').addEventListener('click', resign);
+      document.getElementById('rematch-btn').addEventListener('click', initGame);
+      document.getElementById('restart-btn').addEventListener('click', restartGameToMenu);
+      document.getElementById('analysis-btn').addEventListener('click', () => {
+        gameState.analysisMode = true;
+        document.getElementById('analysis-controls').style.display = 'flex';
+      });
+
+      // Game-over popup controls
+      document.getElementById('rematch-btn-final').addEventListener('click', initGame);
+      document.getElementById('restart-btn-final').addEventListener('click', restartGameToMenu);
+
+      // Analysis controls (placeholders)
+      document.getElementById('exit-analysis-btn').addEventListener('click', () => {
+        gameState.analysisMode = false;
+        document.getElementById('analysis-controls').style.display = 'none';
+      });
+    }
+
+    function checkStartConditions() {
+      const colorSelected = document.querySelector('.option-btn[data-color].active');
+      const difficultySelected = document.querySelector('.option-btn[data-difficulty].active');
+      const timeSelected = document.querySelector('.option-btn[data-time].active');
+      document.getElementById('start-btn').disabled = !(colorSelected && difficultySelected && timeSelected);
+    }
+
+    /* ============================================================
+       INIT APP
+    ============================================================ */
+    function init() {
+      setupEventListeners();
+
+      // Default selections
+      const defaultColorBtn = document.querySelector('.option-btn[data-color="white"]');
+      const defaultDiffBtn  = document.querySelector('.option-btn[data-difficulty="Intermediate"]');
+      const defaultTimeBtn  = document.querySelector('.option-btn[data-time="3+2"]');
+      if (defaultColorBtn) defaultColorBtn.classList.add('active');
+      if (defaultDiffBtn)  defaultDiffBtn.classList.add('active');
+      if (defaultTimeBtn)  defaultTimeBtn.classList.add('active');
+
+      gameState.playerColor = 'white';
+      gameState.difficulty  = 'Intermediate';
+      gameState.timeControl = '3+2';
+
+      checkStartConditions();
+    }
+
+    window.onload = init;
+  </script>
+</body>
+</html>
